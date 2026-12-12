@@ -18,4 +18,6 @@ cat > "$ROOT/menu.php" <<'EOF'
 EOF
 
 echo "EsportRL → http://localhost:$PORT/rl/   (Ctrl+C pour arrêter)"
+# 4 processus : les logos (img.php) se chargent en parallèle de la page
+export PHP_CLI_SERVER_WORKERS=4
 exec php -d display_errors=1 -d error_reporting=-1 -S "localhost:$PORT" -t "$ROOT"

@@ -15,11 +15,12 @@ Source des données : [Liquipedia Rocket League](https://liquipedia.net/rocketle
 | `deploy/`  | copie de référence du script de déploiement du NUC | non |
 
 Dans `public/` :
-- `index.php` : calendrier (à venir + résultats) ;
+- `index.php` : calendrier (en cours, à venir, résultats ; filtres Tous / À venir / Résultats) ;
+- `img.php` : relais des logos d'équipe (uniquement `liquipedia.net/commons/images/…`, cache 24 h) ;
 - `inc/access.php` : contrôle d'accès portail (admin ou droit sur l'app `rocketleague`) ;
-- `inc/data.php` : appels Liquipedia (1 requête / 2 s, User-Agent, gzip), cache fichier, lecture du wikitext ;
-- `inc/layout.php` : en-tête, navigation, sélecteur d'événement, pied de page (`RL_VERSION`) ;
-- `assets/rl.css` : styles ;
+- `inc/data.php` : appels Liquipedia (1 requête / 2 s, 1 page rendue / 30 s, User-Agent, gzip), cache fichier, lecture du wikitext, logos ;
+- `inc/layout.php` : DA « Hextech » du module LoL (barre du haut, menu, cartes de match, badge de version `RL_VERSION`) ;
+- `assets/rl.css` : styles (palette reprise de `lib/theme/hextech.dart` du module LoL) ;
 - `cache/` : non versionné, doit être inscriptible par PHP (`www-data` en prod).
 
 ## Lancer en local (Mac)

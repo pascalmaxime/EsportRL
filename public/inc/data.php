@@ -4,8 +4,9 @@
  *
  * Règles Liquipedia respectées :
  *  - User-Agent qui identifie le projet, gzip ;
- *  - au plus 1 requête toutes les 2 s (verrou partagé entre les requêtes PHP) ;
- *  - uniquement l'API MediaWiki (action=query), jamais les pages HTML du site ;
+ *  - au plus 1 requête API toutes les 2 s, et 1 « parse » (page rendue) toutes les 30 s,
+ *    avec des verrous partagés entre toutes les requêtes PHP ;
+ *  - uniquement l'API MediaWiki, jamais les pages HTML du site ;
  *  - cache serveur obligatoire : chaque réponse est gardée dans cache/.
  * Si Liquipedia ne répond pas, on sert le dernier cache (voir rl_stale_since()).
  */
@@ -13,18 +14,26 @@ declare(strict_types=1);
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) { http_response_code(404); exit; }
 
+const RL_LP_HOST     = 'https://liquipedia.net';
 const RL_LP_API      = 'https://liquipedia.net/rocketleague/api.php';
 const RL_LP_WIKI     = 'https://liquipedia.net/rocketleague/';
 const RL_UA          = 'PortailMaxime-EsportRL/0.1 (https://github.com/pascalmaxime; module perso avec cache serveur)';
 const RL_CACHE_DIR   = __DIR__ . '/../cache';
 const RL_SERIES_PAGE = 'Rocket League Championship Series';
 const RL_TZ          = 'Europe/Paris';
-const RL_GAP_SEC     = 2.1;   // écart minimal entre deux appels à Liquipedia
+
+const RL_GAP_API   = 2.1;    // écart minimal entre deux appels API
+const RL_GAP_PARSE = 30.5;   // écart minimal entre deux « parse »
+const RL_GAP_IMG   = 1.0;    // écart minimal entre deux téléchargements de logo
 
 const RL_TTL_EVENTS   = 6 * 3600;   // liste des événements
-const RL_TTL_LIVE     = 15 * 60;    // événement en cours
-const RL_TTL_UPCOMING = 3600;       // événement à venir
-const RL_TTL_PAST     = 24 * 3600;  // événement terminé
+const RL_TTL_LIVE     = 15 * 60;    // matchs d'un événement en cours
+const RL_TTL_UPCOMING = 3600;       // matchs d'un événement à venir
+const RL_TTL_PAST     = 24 * 3600;  // matchs d'un événement terminé
+const RL_TTL_LOGOS    = 24 * 3600;  // logos et noms courts des équipes
+const RL_TTL_IMG      = 24 * 3600;  // fichiers image des logos
+
+const RL_LIVE_WINDOW = 4 * 3600;    // un match commencé depuis moins de 4 h sans résultat = « en cours »
 
 /* ------------------------------------------------------------------ */
 /*  Cache fichier                                                      */
@@ -43,21 +52,26 @@ function rl_cache_read(string $key): ?array
         return null;
     }
     $j = json_decode((string) file_get_contents($f), true);
-    return (is_array($j) && isset($j['t'], $j['data'])) ? $j : null;
+    return (is_array($j) && isset($j['t']) && array_key_exists('data', $j)) ? $j : null;
 }
 
 function rl_cache_write(string $key, $data): void
 {
-    if (!is_dir(RL_CACHE_DIR)) {
-        @mkdir(RL_CACHE_DIR, 0775, true);
+    rl_write_atomic(rl_cache_path($key), (string) json_encode(['t' => time(), 'data' => $data], JSON_UNESCAPED_UNICODE));
+}
+
+function rl_write_atomic(string $file, string $content): bool
+{
+    $dir = dirname($file);
+    if (!is_dir($dir)) {
+        @mkdir($dir, 0775, true);
     }
-    $f   = rl_cache_path($key);
-    $tmp = $f . '.' . getmypid() . '.tmp';
-    if (@file_put_contents($tmp, json_encode(['t' => time(), 'data' => $data], JSON_UNESCAPED_UNICODE)) !== false) {
-        @rename($tmp, $f);
-    } else {
-        error_log('[EsportRL] cache non inscriptible : ' . RL_CACHE_DIR);
+    $tmp = $file . '.' . getmypid() . '.tmp';
+    if (@file_put_contents($tmp, $content) === false) {
+        error_log('[EsportRL] cache non inscriptible : ' . $dir);
+        return false;
     }
+    return @rename($tmp, $file);
 }
 
 /** Date (timestamp) des plus vieilles données servies depuis un cache périmé, ou null. */
@@ -68,9 +82,10 @@ function rl_stale_since(): ?int
 
 /**
  * Renvoie la donnée en cache si elle a moins de $ttl secondes, sinon appelle $fetch.
- * Si $fetch échoue, renvoie l'ancien cache (marqué « périmé ») ; sans cache, relance l'erreur.
+ * Si $fetch échoue, renvoie l'ancien cache (signalé « périmé » sauf si $quiet) ;
+ * sans cache, relance l'erreur.
  */
-function rl_cached(string $key, int $ttl, callable $fetch)
+function rl_cached(string $key, int $ttl, callable $fetch, bool $quiet = false)
 {
     $c = rl_cache_read($key);
     if ($c !== null && time() - (int) $c['t'] < $ttl) {
@@ -83,8 +98,10 @@ function rl_cached(string $key, int $ttl, callable $fetch)
     } catch (Throwable $e) {
         error_log('[EsportRL] ' . $e->getMessage());
         if ($c !== null) {
-            $prev = $GLOBALS['rl_stale_since'] ?? PHP_INT_MAX;
-            $GLOBALS['rl_stale_since'] = min($prev, (int) $c['t']);
+            if (!$quiet) {
+                $prev = $GLOBALS['rl_stale_since'] ?? PHP_INT_MAX;
+                $GLOBALS['rl_stale_since'] = min($prev, (int) $c['t']);
+            }
             return $c['data'];
         }
         throw new RuntimeException('Liquipedia injoignable et aucune donnée en cache.', 0, $e);
@@ -92,24 +109,32 @@ function rl_cached(string $key, int $ttl, callable $fetch)
 }
 
 /* ------------------------------------------------------------------ */
-/*  Appel API Liquipedia                                               */
+/*  Appels HTTP vers Liquipedia                                        */
 /* ------------------------------------------------------------------ */
 
-/** Réserve un créneau d'appel : 1 requête / RL_GAP_SEC pour tout le serveur. */
-function rl_throttle(): void
+/**
+ * Réserve un créneau d'appel pour le canal $name (un appel / $gap s pour tout le serveur).
+ * Avec $maxWait, renonce (false) si le créneau libre est plus loin que $maxWait secondes.
+ */
+function rl_throttle(string $name, float $gap, ?float $maxWait = null): bool
 {
     if (!is_dir(RL_CACHE_DIR)) {
         @mkdir(RL_CACHE_DIR, 0775, true);
     }
-    $fh = @fopen(RL_CACHE_DIR . '/.lp-throttle', 'c+');
+    $fh = @fopen(RL_CACHE_DIR . '/.lp-throttle-' . $name, 'c+');
     if ($fh === false) {
-        usleep((int) (RL_GAP_SEC * 1e6));   // pas de verrou possible : on attend par prudence
-        return;
+        usleep((int) ($gap * 1e6));   // pas de verrou possible : on attend par prudence
+        return true;
     }
     flock($fh, LOCK_EX);
     $last = (float) stream_get_contents($fh);
     $now  = microtime(true);
-    $slot = max($now, $last + RL_GAP_SEC);
+    $slot = max($now, $last + $gap);
+    if ($maxWait !== null && $slot - $now > $maxWait) {
+        flock($fh, LOCK_UN);
+        fclose($fh);
+        return false;
+    }
     ftruncate($fh, 0);
     rewind($fh);
     fwrite($fh, (string) $slot);
@@ -119,36 +144,54 @@ function rl_throttle(): void
     if ($slot > $now) {
         usleep((int) (($slot - $now) * 1e6));
     }
+    return true;
 }
 
-/** Appel de l'API MediaWiki (seule l'action « query » est autorisée). */
-function rl_api(array $params): array
+/** GET vers liquipedia.net uniquement. Renvoie [code HTTP, corps, content-type]. */
+function rl_http_get(string $url, int $timeout, array $headers = []): array
 {
-    if (($params['action'] ?? '') !== 'query') {
-        throw new InvalidArgumentException('Action API non autorisée');
+    if (strncmp($url, RL_LP_HOST . '/', strlen(RL_LP_HOST) + 1) !== 0) {
+        throw new InvalidArgumentException('Hôte non autorisé');
     }
-    $params += ['format' => 'json', 'formatversion' => '2'];
-    rl_throttle();
-
-    $ch = curl_init(RL_LP_API . '?' . http_build_query($params));
+    $ch = curl_init($url);
     curl_setopt_array($ch, [
         CURLOPT_RETURNTRANSFER => true,
         CURLOPT_CONNECTTIMEOUT => 5,
-        CURLOPT_TIMEOUT        => 8,
+        CURLOPT_TIMEOUT        => $timeout,
         CURLOPT_USERAGENT      => RL_UA,
         CURLOPT_ENCODING       => 'gzip',
         CURLOPT_FOLLOWLOCATION => false,
-        CURLOPT_HTTPHEADER     => ['Accept: application/json'],
+        CURLOPT_HTTPHEADER     => $headers,
     ]);
     $body = curl_exec($ch);
     $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
+    $type = (string) curl_getinfo($ch, CURLINFO_CONTENT_TYPE);
     $err  = curl_error($ch);
     // pas de curl_close() : inutile depuis PHP 8 et déprécié en 8.5
-
-    if ($body === false || $code !== 200) {
-        throw new RuntimeException("Liquipedia : HTTP $code $err");
+    if ($body === false) {
+        throw new RuntimeException("Liquipedia : $err");
     }
-    $j = json_decode((string) $body, true);
+    return [$code, (string) $body, $type];
+}
+
+/** Appel de l'API MediaWiki : actions « query » et « parse » uniquement. */
+function rl_api(array $params): array
+{
+    $action = $params['action'] ?? '';
+    if ($action !== 'query' && $action !== 'parse') {
+        throw new InvalidArgumentException('Action API non autorisée');
+    }
+    if ($action === 'parse' && !rl_throttle('parse', RL_GAP_PARSE, 3.0)) {
+        throw new RuntimeException('Liquipedia : quota « parse » (1 / 30 s) occupé, nouvel essai plus tard');
+    }
+    rl_throttle('api', RL_GAP_API);
+    $params += ['format' => 'json', 'formatversion' => '2'];
+
+    [$code, $body] = rl_http_get(RL_LP_API . '?' . http_build_query($params), $action === 'parse' ? 15 : 8, ['Accept: application/json']);
+    if ($code !== 200) {
+        throw new RuntimeException("Liquipedia : HTTP $code");
+    }
+    $j = json_decode($body, true);
     if (!is_array($j)) {
         throw new RuntimeException('Liquipedia : réponse non JSON');
     }
@@ -367,7 +410,7 @@ function rl_season_of(string $t): string
 /** Liste des événements RLCS (3v3), du plus récent au plus ancien. */
 function rl_events(): array
 {
-    return rl_cached('events-v1', RL_TTL_EVENTS, static function (): array {
+    return rl_cached('events-v2', RL_TTL_EVENTS, static function (): array {
         // 1) liens de la page de la série
         $titles = [];
         $cont   = [];
@@ -425,6 +468,7 @@ function rl_parse_infobox(string $title, string $wt): ?array
         $edate = $sdate;
     }
     $prize = preg_replace('/[^\d]/', '', rl_wt_plain($p['prizepoolusd'] ?? ''));
+    $teams = rl_wt_plain($p['team_number'] ?? '');
     return [
         'title'   => $title,
         'season'  => rl_season_of($title),
@@ -437,7 +481,8 @@ function rl_parse_infobox(string $title, string $wt): ?array
         'venue'   => rl_wt_plain($p['venue'] ?? ''),
         'type'    => strtolower(rl_wt_plain($p['type'] ?? '')),
         'prize'   => $prize !== '' ? (int) $prize : null,
-        'teams'   => ctype_digit(rl_wt_plain($p['team_number'] ?? '')) ? (int) rl_wt_plain($p['team_number']) : null,
+        'teams'   => ctype_digit($teams) ? (int) $teams : null,
+        'icon'    => rl_wt_plain($p['icondark'] ?? '') ?: rl_wt_plain($p['icon'] ?? ''),
     ];
 }
 
@@ -554,10 +599,10 @@ function rl_parse_matches(string $wt): array
             }
             $best = -1;
             foreach ($rh as $h) {
-                $hr = (int) $h[1][0];
-                $hm2 = (int) $h[2][0];
-                if ($h[0][1] >= $bStart && $h[0][1] < $off && $hr === (int) $km[1] && $hm2 <= (int) $km[2] && $hm2 > $best) {
-                    $best  = $hm2;
+                $hRound = (int) $h[1][0];
+                $hMatch = (int) $h[2][0];
+                if ($h[0][1] >= $bStart && $h[0][1] < $off && $hRound === (int) $km[1] && $hMatch <= (int) $km[2] && $hMatch > $best) {
+                    $best  = $hMatch;
                     $round = rl_wt_plain($h[3][0]);
                 }
             }
@@ -615,12 +660,237 @@ function rl_parse_matches(string $wt): array
     return $matches;
 }
 
-/** Sépare en [à venir (chronologique), résultats (du plus récent au plus ancien)]. */
-function rl_split_matches(array $matches): array
+/**
+ * Statut d'affichage : 'done' (résultat), 'live' (commencé depuis moins de 4 h, pas de résultat),
+ * 'pending' (commencé depuis plus longtemps, résultat pas encore saisi) ou 'upcoming'.
+ */
+function rl_match_status(array $m, ?int $now = null): string
 {
-    $up  = array_values(array_filter($matches, static fn(array $m): bool => !$m['finished']));
-    $res = array_values(array_filter($matches, static fn(array $m): bool => $m['finished']));
-    usort($up, static fn(array $a, array $b): int => [$a['ts'] === null, $a['ts']] <=> [$b['ts'] === null, $b['ts']]);
-    usort($res, static fn(array $a, array $b): int => ($b['ts'] ?? 0) <=> ($a['ts'] ?? 0));
-    return [$up, $res];
+    if ($m['finished']) {
+        return 'done';
+    }
+    $now = $now ?? time();
+    if ($m['ts'] !== null && $m['hasTime'] && $m['ts'] <= $now) {
+        return $now - $m['ts'] < RL_LIVE_WINDOW ? 'live' : 'pending';
+    }
+    return 'upcoming';
+}
+
+/**
+ * Ordre du calendrier (comme le module LoL) : en cours, puis à venir du plus proche au plus
+ * lointain, puis résultats du plus récent au plus ancien. $filter : tous | avenir | resultats.
+ */
+function rl_order_matches(array $matches, string $filter): array
+{
+    $live = $up = $done = [];
+    foreach ($matches as $m) {
+        $m['status'] = rl_match_status($m);
+        if ($m['status'] === 'live') {
+            $live[] = $m;
+        } elseif ($m['status'] === 'done') {
+            $done[] = $m;
+        } else {
+            $up[] = $m;
+        }
+    }
+    $asc = static fn(array $a, array $b): int => [$a['ts'] === null, $a['ts']] <=> [$b['ts'] === null, $b['ts']];
+    usort($live, $asc);
+    usort($up, $asc);
+    usort($done, static fn(array $a, array $b): int => ($b['ts'] ?? 0) <=> ($a['ts'] ?? 0));
+    if ($filter === 'avenir') {
+        return array_merge($live, $up);
+    }
+    if ($filter === 'resultats') {
+        return $done;
+    }
+    return array_merge($live, $up, $done);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Logos et noms courts des équipes (page rendue, 1 « parse » / jour)  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ['teams' => [nom en minuscules => ['short' => 'VIT', 'logo' => '/commons/images/...']],
+ *  'icon' => logo de l'événement ou null]. Tableau vide si indisponible (jamais bloquant).
+ */
+function rl_event_logos(array $ev): array
+{
+    try {
+        return rl_cached('logos-v1-' . $ev['title'], RL_TTL_LOGOS, static function () use ($ev): array {
+            $j    = rl_api(['action' => 'parse', 'page' => $ev['title'], 'prop' => 'text', 'disablelimitreport' => '1']);
+            $html = $j['parse']['text'] ?? '';
+            if (!is_string($html) || $html === '') {
+                throw new RuntimeException('Liquipedia : page rendue vide');
+            }
+            return rl_parse_logos($html, (string) ($ev['icon'] ?? ''));
+        }, true);
+    } catch (Throwable $e) {
+        return ['teams' => [], 'icon' => null];
+    }
+}
+
+function rl_xp_class(string $cls): string
+{
+    return "contains(concat(' ', normalize-space(@class), ' '), ' $cls ')";
+}
+
+/** Meilleure source d'une image (la plus grande du srcset), chemin relatif /commons/images/... */
+function rl_img_path(?DOMElement $img): ?string
+{
+    if ($img === null) {
+        return null;
+    }
+    $src = $img->getAttribute('src');
+    $set = trim($img->getAttribute('srcset'));
+    if ($set !== '') {
+        $cands = array_map('trim', explode(',', $set));
+        $last  = (string) strtok((string) end($cands), ' ');
+        if ($last !== '') {
+            $src = $last;
+        }
+    }
+    if (strncmp($src, RL_LP_HOST, strlen(RL_LP_HOST)) === 0) {
+        $src = substr($src, strlen(RL_LP_HOST));
+    }
+    return rl_logo_path_ok($src) ? $src : null;
+}
+
+/** Extrait les logos (version sombre de préférence) et noms courts du HTML rendu. */
+function rl_parse_logos(string $html, string $iconFile): array
+{
+    $dom = new DOMDocument();
+    @$dom->loadHTML('<?xml encoding="utf-8"?>' . $html, LIBXML_NOERROR | LIBXML_NOWARNING | LIBXML_NONET | LIBXML_COMPACT);
+    $xp = new DOMXPath($dom);
+
+    $first = static function (DOMXPath $xp, string $q, DOMNode $ctx): ?DOMElement {
+        $n = $xp->query($q, $ctx);
+        $e = ($n !== false && $n->length) ? $n->item(0) : null;
+        return $e instanceof DOMElement ? $e : null;
+    };
+    $logoOf = static function (DOMXPath $xp, DOMNode $ctx) use ($first): ?string {
+        $dark  = $first($xp, './/span[' . rl_xp_class('team-template-darkmode') . ']//img', $ctx);
+        $plain = $first($xp, './/span[' . rl_xp_class('team-template-image-icon') . ' and not(' . rl_xp_class('team-template-lightmode') . ') and not(' . rl_xp_class('team-template-darkmode') . ')]//img', $ctx);
+        $light = $first($xp, './/span[' . rl_xp_class('team-template-lightmode') . ']//img', $ctx);
+        return rl_img_path($dark) ?? rl_img_path($plain) ?? rl_img_path($light);
+    };
+
+    $teams = [];
+    $add = static function (string $name, ?string $short, ?string $logo, array $aliases = []) use (&$teams): void {
+        $name = trim($name);
+        if ($name === '' || strcasecmp($name, 'TBD') === 0) {
+            return;
+        }
+        foreach (array_unique(array_filter(array_merge([$name], $aliases))) as $alias) {
+            $k = mb_strtolower(trim($alias));
+            $cur = $teams[$k] ?? ['short' => null, 'logo' => null];
+            $teams[$k] = [
+                'short' => $cur['short'] ?? ($short !== null && $short !== '' && strcasecmp($short, 'TBD') !== 0 ? $short : null),
+                'logo'  => $cur['logo'] ?? $logo,
+            ];
+        }
+    };
+
+    // cartes de match / brackets : nom, nom court, logo
+    foreach ($xp->query('//*[' . rl_xp_class('block-team') . ']') ?: [] as $b) {
+        $nameEl  = $first($xp, './/*[' . rl_xp_class('team-name') . ']', $b);
+        $shortEl = $first($xp, './/*[' . rl_xp_class('team-shortname') . ']', $b);
+        $brEl    = $first($xp, './/*[' . rl_xp_class('team-bracketname') . ']', $b);
+        $linkEl  = $first($xp, './/span[' . rl_xp_class('team-template-image-icon') . ']//a[@title]', $b);
+        $name    = $nameEl ? $nameEl->textContent : ($linkEl ? $linkEl->getAttribute('title') : '');
+        $add($name, $shortEl ? trim($shortEl->textContent) : null, $logoOf($xp, $b),
+             [$brEl ? $brEl->textContent : '', $linkEl ? $linkEl->getAttribute('title') : '']);
+    }
+    // listes d'équipes (participants…) : nom + logo
+    foreach ($xp->query('//*[@data-highlighting-class or @data-highlightingclass]') ?: [] as $s) {
+        if (!$s instanceof DOMElement) {
+            continue;
+        }
+        $name = $s->getAttribute('data-highlighting-class') ?: $s->getAttribute('data-highlightingclass');
+        $add($name, null, $logoOf($xp, $s));
+    }
+
+    // logo de l'événement (icondark de l'infobox)
+    $icon = null;
+    if ($iconFile !== '') {
+        $needle = str_replace(' ', '_', $iconFile);
+        foreach ($xp->query('//img') ?: [] as $img) {
+            if ($img instanceof DOMElement && strpos(rawurldecode($img->getAttribute('src')), $needle) !== false) {
+                $icon = rl_img_path($img);
+                if ($icon !== null) {
+                    break;
+                }
+            }
+        }
+    }
+    return ['teams' => $teams, 'icon' => $icon];
+}
+
+/** Infos d'une équipe pour l'affichage : ['short' => ?string, 'logo' => ?string]. */
+function rl_team_info(array $logos, string $name): array
+{
+    return $logos['teams'][mb_strtolower(trim($name))] ?? ['short' => null, 'logo' => null];
+}
+
+/* ------------------------------------------------------------------ */
+/*  Fichiers image des logos (servis par img.php)                      */
+/* ------------------------------------------------------------------ */
+
+/** Chemin d'image Liquipedia autorisé (liste blanche stricte : /commons/images/…). */
+function rl_logo_path_ok(string $p): bool
+{
+    if (strpos($p, '..') !== false) {
+        return false;
+    }
+    $seg = "[A-Za-z0-9._%()~!,'+\\-]+";
+    $ext = '\.(?:png|jpe?g|gif|webp)';
+    return preg_match("#^/commons/images/(?:thumb/)?[0-9a-f]/[0-9a-f]{2}/{$seg}{$ext}(?:/\\d{1,4}px-{$seg}{$ext})?$#i", $p) === 1;
+}
+
+function rl_is_image(string $b): bool
+{
+    return strncmp($b, "\x89PNG", 4) === 0 || strncmp($b, "\xFF\xD8\xFF", 3) === 0
+        || strncmp($b, 'GIF8', 4) === 0 || (strncmp($b, 'RIFF', 4) === 0 && substr($b, 8, 4) === 'WEBP');
+}
+
+/** Logo en cache (téléchargé si besoin) : ['file' => chemin local, 'type' => mime] ou null. */
+function rl_logo_get(string $path): ?array
+{
+    if (!rl_logo_path_ok($path)) {
+        return null;
+    }
+    $ext  = strtolower(pathinfo($path, PATHINFO_EXTENSION));
+    $ext  = $ext === 'jpeg' ? 'jpg' : $ext;
+    $mime = ['png' => 'image/png', 'jpg' => 'image/jpeg', 'gif' => 'image/gif', 'webp' => 'image/webp'][$ext] ?? null;
+    if ($mime === null) {
+        return null;
+    }
+    $file = RL_CACHE_DIR . '/img/' . sha1($path) . '.' . $ext;
+    $miss = $file . '.miss';
+    $have = is_file($file);
+    if ($have && time() - (int) filemtime($file) < RL_TTL_IMG) {
+        return ['file' => $file, 'type' => $mime];
+    }
+    if (!$have && is_file($miss) && time() - (int) filemtime($miss) < 3600) {
+        return null;                                   // échec récent : on ne réessaie pas tout de suite
+    }
+    try {
+        rl_throttle('img', RL_GAP_IMG);
+        [$code, $body] = rl_http_get(RL_LP_HOST . $path, 8, ['Accept: image/*']);
+        if ($code !== 200 || !rl_is_image($body) || strlen($body) > 2_000_000) {
+            throw new RuntimeException("logo HTTP $code");
+        }
+        if (rl_write_atomic($file, $body)) {
+            @unlink($miss);
+            return ['file' => $file, 'type' => $mime];
+        }
+    } catch (Throwable $e) {
+        error_log('[EsportRL] ' . $e->getMessage() . ' ' . $path);
+    }
+    if ($have) {
+        @touch($file);                                 // on garde l'ancien logo, nouvel essai plus tard
+        return ['file' => $file, 'type' => $mime];
+    }
+    @touch($miss);
+    return null;
 }
