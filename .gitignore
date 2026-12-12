@@ -1,0 +1,9 @@
+# cache des réponses Liquipedia (régénéré automatiquement)
+public/cache/*
+!public/cache/.gitkeep
+
+# secrets éventuels (jamais dans le repo)
+public/secrets.php
+
+# macOS
+.DS_Store
