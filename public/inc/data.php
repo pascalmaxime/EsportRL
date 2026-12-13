@@ -391,8 +391,8 @@ function rl_today(): string
 function rl_is_event_title(string $t): bool
 {
     $p = explode('/', $t);
-    if ($p[0] !== RL_SERIES_PAGE) {
-        return false;
+    if ($p[0] !== RL_SERIES_PAGE || preg_match('/\b(Points|Rankings|Statistics)\b/i', (string) end($p))) {
+        return false;                                  // classements et stats : pas des tournois
     }
     if (count($p) === 3 && preg_match('/^\d{4}/', $p[1])) {
         return true;                                   // RLCS/2026/Paris Major
@@ -410,7 +410,7 @@ function rl_season_of(string $t): string
 /** Liste des événements RLCS (3v3), du plus récent au plus ancien. */
 function rl_events(): array
 {
-    return rl_cached('events-v2', RL_TTL_EVENTS, static function (): array {
+    return rl_cached('events-v3', RL_TTL_EVENTS, static function (): array {
         // 1) liens de la page de la série
         $titles = [];
         $cont   = [];
@@ -523,7 +523,7 @@ function rl_event_matches(array $ev): array
 {
     $state = rl_event_state($ev);
     $ttl   = $state === 'encours' ? RL_TTL_LIVE : ($state === 'avenir' ? RL_TTL_UPCOMING : RL_TTL_PAST);
-    return rl_cached('matches-v1-' . $ev['title'], $ttl, static function () use ($ev): array {
+    return rl_cached('matches-v2-' . $ev['title'], $ttl, static function () use ($ev): array {
         $wt = rl_fetch_wikitext($ev['title']);
         if ($wt === null) {
             throw new RuntimeException('Liquipedia : page introuvable ' . $ev['title']);
@@ -557,7 +557,16 @@ function rl_parse_opponent(string $v): ?array
  */
 function rl_parse_matches(string $wt): array
 {
-    $wt = preg_replace('/<!--.*?-->/s', '', $wt) ?? $wt;
+    // Commentaires : on garde leur texte et leur position (certains brackets nomment leurs rounds
+    // ainsi : <!-- Upper Bracket Round 1 -->), puis on les remplace par des espaces de même
+    // longueur pour que les positions restent justes.
+    $comments = [];
+    if (preg_match_all('/<!--(.*?)-->/s', $wt, $cm, PREG_OFFSET_CAPTURE | PREG_SET_ORDER)) {
+        foreach ($cm as $c) {
+            $comments[] = [$c[0][1], trim($c[1][0])];
+        }
+    }
+    $wt = preg_replace_callback('/<!--.*?-->/s', static fn(array $m): string => str_repeat(' ', strlen($m[0])), $wt) ?? $wt;
 
     // titres de section (pour savoir dans quelle phase on est)
     preg_match_all('/^(={2,5})\s*(.*?)\s*\1\s*$/m', $wt, $hm, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
@@ -569,8 +578,23 @@ function rl_parse_matches(string $wt): array
     $brackets = array_map(static fn(array $b): int => $b[0], rl_wt_find($wt, 'Bracket'));
     preg_match_all('/\|\s*R(\d+)M(\d+)header\s*=\s*([^\n|]*)/', $wt, $rh, PREG_OFFSET_CAPTURE | PREG_SET_ORDER);
 
+    $found = rl_wt_find($wt, 'Match');
+    // commentaires utilisables comme nom de round : hors des matchs, et qui ressemblent à un round
+    $spans = array_map(static fn(array $f): array => [$f[0], $f[0] + strlen($f[1])], $found);
+    $roundComments = array_values(array_filter($comments, static function (array $c) use ($spans): bool {
+        if (strlen($c[1]) > 60 || !preg_match('/\b(Bracket|Round|Final|Finals|Semifinals?|Quarterfinals?|Group|Stage|Tiebreaker|Showmatch|Third Place)\b/i', $c[1])) {
+            return false;
+        }
+        foreach ($spans as [$a, $b]) {
+            if ($c[0] > $a && $c[0] < $b) {
+                return false;
+            }
+        }
+        return true;
+    }));
+
     $matches = [];
-    foreach (rl_wt_find($wt, 'Match') as [$off, $raw]) {
+    foreach ($found as [$off, $raw]) {
         $p  = rl_wt_params($raw);
         $o1 = rl_parse_opponent($p['opponent1'] ?? '');
         $o2 = rl_parse_opponent($p['opponent2'] ?? '');
@@ -604,6 +628,13 @@ function rl_parse_matches(string $wt): array
                 if ($h[0][1] >= $bStart && $h[0][1] < $off && $hRound === (int) $km[1] && $hMatch <= (int) $km[2] && $hMatch > $best) {
                     $best  = $hMatch;
                     $round = rl_wt_plain($h[3][0]);
+                }
+            }
+            if ($round === '') {                       // pas d'en-tête : dernier commentaire de round au-dessus
+                foreach ($roundComments as [$cOff, $cTxt]) {
+                    if ($cOff >= $bStart && $cOff < $off) {
+                        $round = $cTxt;
+                    }
                 }
             }
         }

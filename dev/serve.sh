@@ -17,6 +17,9 @@ cat > "$ROOT/menu.php" <<'EOF'
 <p style="font-family:system-ui;padding:2rem">Faux menu du portail (local). <a href="/rl/">→ Rocket League</a></p>
 EOF
 
+# http://localhost:8000/ redirige vers le module
+echo '<?php header("Location: /rl/");' > "$ROOT/index.php"
+
 echo "EsportRL → http://localhost:$PORT/rl/   (Ctrl+C pour arrêter)"
 # 4 processus : les logos (img.php) se chargent en parallèle de la page
 export PHP_CLI_SERVER_WORKERS=4
