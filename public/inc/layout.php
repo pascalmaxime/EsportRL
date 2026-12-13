@@ -8,7 +8,7 @@ declare(strict_types=1);
 
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) { http_response_code(404); exit; }
 
-const RL_VERSION = '0.1-dev';
+const RL_VERSION = '1.0.1';
 
 /** Onglets, dans l'ordre du module LoL. Fichier null = pas encore disponible. */
 const RL_PAGES = [

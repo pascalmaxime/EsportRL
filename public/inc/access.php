@@ -6,10 +6,11 @@
  * Autorisé : un administrateur, ou un utilisateur qui a une ligne dans `acces`
  * pour l'app `rocketleague`. Sinon 403, même en tapant l'URL à la main.
  *
- * ⚠ Schéma supposé (à confirmer avant la mise en prod, étape 5) :
- *   users(id, role)  — role = 'admin' pour un administrateur
- *   acces(user_id, app_id) + apps(id, cle)
- * Si une requête échoue (colonne différente…), l'accès est REFUSÉ et l'erreur part dans le log PHP.
+ * Schéma du portail (confirmé le 13/12/2026, base suivi_conges) :
+ *   users(id, role enum('admin','user'), statut enum('actif','desactive'), …)
+ *   acces(user_id, app_id) + apps(id, cle, …)
+ * Un compte désactivé est refusé, même admin. Si une requête échoue, l'accès est REFUSÉ
+ * et l'erreur part dans le log PHP.
  */
 declare(strict_types=1);
 
@@ -36,8 +37,9 @@ const RL_APP_KEY = 'rocketleague';
 
 function rl_user_allowed(): bool
 {
-    if (function_exists('is_admin') && is_admin()) {
-        return true;
+    // Uniquement en local : le bouchon dev/config.php définit cette fonction (jamais le vrai portail).
+    if (function_exists('rl_dev_is_admin')) {
+        return rl_dev_is_admin();
     }
     $uid = $_SESSION['uid'] ?? null;
     if ($uid === null) {
@@ -45,9 +47,13 @@ function rl_user_allowed(): bool
     }
     try {
         $pdo = db();
-        $st  = $pdo->prepare('SELECT role FROM users WHERE id = ?');
+        $st  = $pdo->prepare('SELECT role, statut FROM users WHERE id = ?');
         $st->execute([$uid]);
-        if ((string) $st->fetchColumn() === 'admin') {
+        $user = $st->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($user) || $user['statut'] !== 'actif') {
+            return false;
+        }
+        if ($user['role'] === 'admin') {
             return true;
         }
         $st = $pdo->prepare('SELECT 1 FROM acces a JOIN apps p ON p.id = a.app_id WHERE a.user_id = ? AND p.cle = ? LIMIT 1');

@@ -20,8 +20,8 @@ function require_login(): void
     $_SESSION['uid'] = $_SESSION['uid'] ?? 1;   // faux utilisateur n°1
 }
 
-/** Faux admin (le vrai config.php n'a peut-être pas cette fonction : access.php gère les deux cas). */
-function is_admin(): bool
+/** Faux admin, local uniquement (nom propre au module : ne peut pas exister dans le vrai config.php). */
+function rl_dev_is_admin(): bool
 {
     return getenv('RL_DEV_DENY') !== '1';   // RL_DEV_DENY=1 ./dev/serve.sh → tester le refus d'accès
 }
